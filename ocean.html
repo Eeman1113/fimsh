@@ -1,0 +1,1332 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Living Ocean</title>
+<style>
+body,html{margin:0;padding:0;width:100vw;height:100vh;background:#010a15;overflow:hidden}
+#c{width:100vw;height:100vh;object-fit:contain;image-rendering:pixelated;image-rendering:crisp-edges;cursor:crosshair}
+</style></head><body><canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ============================================================
+// LIVING OCEAN — Merged Ecosystem Simulation
+// Spine-based IK fish + mass-conservation + 14 species
+// Zero external dependencies
+// ============================================================
+
+const W = 800, H = 450;
+const TOTAL_MASS = 80000;
+const FLOOR_Y = H - 20;
+
+// ===== VEC2 =====
+class Vec2 {
+  constructor(x=0,y=0){this.x=x;this.y=y}
+  add(v){this.x+=v.x;this.y+=v.y;return this}
+  sub(v){this.x-=v.x;this.y-=v.y;return this}
+  mult(n){this.x*=n;this.y*=n;return this}
+  div(n){if(n){this.x/=n;this.y/=n}return this}
+  magSq(){return this.x*this.x+this.y*this.y}
+  mag(){return Math.sqrt(this.magSq())}
+  normalize(){let m=this.mag();if(m)this.div(m);return this}
+  limit(max){if(this.magSq()>max*max){this.normalize();this.mult(max)}return this}
+  copy(){return new Vec2(this.x,this.y)}
+  dist(v){let dx=this.x-v.x,dy=this.y-v.y;return Math.sqrt(dx*dx+dy*dy)}
+  set(x,y){this.x=x;this.y=y;return this}
+}
+function v2(x,y){return new Vec2(x,y)}
+
+function rand(a,b){return Math.random()*(b-a)+a}
+function randI(a,b){return Math.floor(rand(a,b+1))}
+function clamp(v,lo,hi){return v<lo?lo:v>hi?hi:v}
+function pick(a){return a[Math.floor(Math.random()*a.length)]}
+function lerpN(a,b,t){return a+(b-a)*t}
+function wrapX(x){return((x%W)+W)%W}
+function torusDx(x1,x2){let d=x1-x2;if(d>W/2)d-=W;if(d<-W/2)d+=W;return d}
+function torusDist(a,b){let dx=Math.abs(a.x-b.x);if(dx>W/2)dx=W-dx;let dy=a.y-b.y;return Math.sqrt(dx*dx+dy*dy)}
+
+// ===== SPATIAL HASH =====
+class SpatialHash {
+  constructor(cs){
+    this.cs=cs;this.cols=Math.ceil(W/cs);this.rows=Math.ceil(H/cs);this.cells=new Map();
+  }
+  clear(){this.cells.clear()}
+  _key(x,y){
+    let c=Math.floor(x/this.cs),r=Math.floor(y/this.cs);
+    if(c<0)c+=this.cols;if(c>=this.cols)c-=this.cols;
+    r=clamp(r,0,this.rows-1);
+    return(r<<16)|c;
+  }
+  insert(e){
+    let k=this._key(e.pos.x,e.pos.y);
+    let cell=this.cells.get(k);
+    if(!cell){cell=[];this.cells.set(k,cell)}
+    cell.push(e);
+  }
+  query(x,y,radius){
+    let res=[];
+    let rc=Math.ceil(radius/this.cs);
+    let cc=Math.floor(x/this.cs),cr=Math.floor(y/this.cs);
+    for(let i=-rc;i<=rc;i++){
+      for(let j=-rc;j<=rc;j++){
+        let c=cc+i,r=cr+j;
+        if(c<0)c+=this.cols;if(c>=this.cols)c-=this.cols;
+        if(r<0||r>=this.rows)continue;
+        let k=(r<<16)|c;
+        let cell=this.cells.get(k);
+        if(!cell)continue;
+        for(let e of cell){
+          let dx=Math.abs(e.pos.x-x);
+          if(dx>W/2)dx=W-dx;
+          let dy=e.pos.y-y;
+          if(dx*dx+dy*dy<radius*radius)res.push(e);
+        }
+      }
+    }
+    return res;
+  }
+}
+
+// ===== GRID ECOSYSTEM (Nutrients + Phytoplankton) =====
+class GridEco {
+  constructor(){
+    this.cs=20;
+    this.cols=Math.ceil(W/this.cs);
+    this.rows=Math.ceil(H/this.cs);
+    this.len=this.cols*this.rows;
+    this.N=new Float32Array(this.len);
+    this.P=new Float32Array(this.len);
+    let initN=TOTAL_MASS*0.4/this.len;
+    for(let i=0;i<this.len;i++)this.N[i]=initN;
+  }
+  idx(x,y){
+    let c=Math.floor(x/this.cs),r=Math.floor(y/this.cs);
+    if(c<0)c+=this.cols;if(c>=this.cols)c-=this.cols;
+    r=clamp(r,0,this.rows-1);
+    return r*this.cols+c;
+  }
+  update(sun){
+    for(let r=0;r<this.rows;r++){
+      let depthLight=sun*(1-r/this.rows);
+      for(let c=0;c<this.cols;c++){
+        let i=r*this.cols+c;
+        // Diffusion
+        if(Math.random()<0.1){
+          let ni=r*this.cols+((c+1)%this.cols);
+          let d=(this.N[i]-this.N[ni])*0.1;
+          this.N[i]-=d;this.N[ni]+=d;
+        }
+        // Vertical nutrient diffusion (upwelling)
+        if(r>0&&Math.random()<0.05){
+          let ui=(r-1)*this.cols+c;
+          let d=(this.N[i]-this.N[ui])*0.05;
+          this.N[i]-=d;this.N[ui]+=d;
+        }
+        // Photosynthesis: N + light -> P
+        if(depthLight>0.1&&this.N[i]>0.1){
+          let g=Math.min(this.N[i]*0.05*depthLight,2.0);
+          this.N[i]-=g;this.P[i]+=g;
+        }
+        // Phyto death: P -> N
+        let death=this.P[i]*0.01;
+        this.P[i]-=death;this.N[i]+=death;
+      }
+    }
+  }
+  eatP(x,y,amt){let i=this.idx(x,y);let c=Math.min(this.P[i],amt);this.P[i]-=c;return c}
+  addN(x,y,amt){this.N[this.idx(x,y)]+=amt}
+}
+
+// ===== SPECIES =====
+const SP = {
+  sardine:{
+    type:'sardine',bType:'schooler',mass:2,speed:2.2,maxF:0.15,sight:70,
+    color:'#a0d8ef',under:'#ddeeff',accent:'#5080a0',
+    len:5,sLen:3,w:[1,3,2.5,1,0.5],tail:'forked',tailSz:4,
+    diet:['zooplankton'],preds:['mackerel','barracuda','grouper','shark'],
+    al:1.2,co:1.0,sep:1.5,ev:4.0,fo:1.0,maxAge:2500
+  },
+  damselfish:{
+    type:'damselfish',bType:'territorial',mass:2,speed:1.8,maxF:0.12,sight:40,
+    color:'#e8c820',under:'#fff060',accent:'#b89800',
+    len:4,sLen:3,w:[1,3,3.5,1],tail:'fan',tailSz:4,dorsal:true,
+    diet:['zooplankton'],preds:['grouper','barracuda','shark'],
+    al:0.2,co:0.2,sep:1.5,ev:3.0,fo:1.0,maxAge:3000,terr:40
+  },
+  clownfish:{
+    type:'clownfish',bType:'symbiont',mass:1.5,speed:1.5,maxF:0.12,sight:30,
+    color:'#e07020',under:'#f0d0b0',accent:'#ffffff',
+    len:4,sLen:3,w:[1,2.5,2,0.5],tail:'fan',tailSz:3,
+    diet:['zooplankton'],preds:['grouper'],
+    al:0,co:0,sep:1.0,ev:3.0,fo:1.0,maxAge:3500
+  },
+  tang:{
+    type:'tang',bType:'grazer',mass:4,speed:1.6,maxF:0.1,sight:50,
+    color:'#3060e0',under:'#6090f0',accent:'#e0d020',
+    len:5,sLen:4,w:[2,4,5,3,1],tail:'fan',tailSz:5,dorsal:true,dorsalH:8,
+    diet:['algae'],preds:['grouper','barracuda','shark'],
+    al:0.5,co:0.3,sep:1.0,ev:3.0,fo:1.5,maxAge:3000
+  },
+  parrotfish:{
+    type:'parrotfish',bType:'grazer',mass:5,speed:1.4,maxF:0.08,sight:60,
+    color:'#29c2a6',under:'#e359a8',accent:'#ffd700',
+    len:6,sLen:5,w:[2,5,6,4,2,1],tail:'fan',tailSz:5,
+    diet:['algae'],preds:['shark','grouper'],
+    al:0.2,co:0.2,sep:1.0,ev:3.0,fo:1.5,maxAge:4000
+  },
+  wrasse:{
+    type:'wrasse',bType:'cleaner',mass:1,speed:2.0,maxF:0.15,sight:50,
+    color:'#2080e0',under:'#80c0ff',accent:'#102040',
+    len:4,sLen:2,w:[0.5,2,1.5,0.5],tail:'fan',tailSz:2,
+    diet:['parasites'],preds:['grouper'],
+    al:0,co:0,sep:1.0,ev:3.0,fo:1.0,maxAge:2500
+  },
+  mackerel:{
+    type:'mackerel',bType:'packHunter',mass:5,speed:2.6,maxF:0.1,sight:120,burst:4.0,
+    color:'#4db8ff',under:'#a8dcf0',accent:'#2a6090',
+    len:6,sLen:5,w:[2,4,5,3,1.5,0.5],tail:'forked',tailSz:5,
+    diet:['sardine'],preds:['shark'],
+    al:1.0,co:0.5,sep:1.5,ev:2.0,fo:1.5,maxAge:3000
+  },
+  barracuda:{
+    type:'barracuda',bType:'cruiser',mass:8,speed:2.8,maxF:0.08,sight:150,burst:5.0,
+    color:'#b0c0d0',under:'#d8e8f0',accent:'#506070',
+    len:8,sLen:5,w:[2,3,4,4,3,2.5,1.5,0.5],tail:'forked',tailSz:5,
+    diet:['sardine','damselfish','tang','wrasse'],preds:['shark'],
+    al:0,co:0,sep:1.5,ev:1.0,fo:2.0,maxAge:4000
+  },
+  grouper:{
+    type:'grouper',bType:'ambush',mass:15,speed:1.0,maxF:0.2,sight:150,burst:4.5,
+    color:'#6b5b4e',under:'#8b7b6e',accent:'#4a3d33',
+    len:7,sLen:7,w:[4,8,9,7,5,3,1],tail:'rounded',tailSz:6,
+    diet:['sardine','damselfish','tang','parrotfish','clownfish','wrasse'],preds:['shark'],
+    al:0,co:0,sep:2.0,ev:2.0,fo:2.0,maxAge:6000,ambush:true
+  },
+  shark:{
+    type:'shark',bType:'apex',mass:60,speed:1.8,maxF:0.05,sight:250,burst:3.5,
+    color:'#808a96',under:'#cfd6de',accent:'#505860',
+    len:9,sLen:12,w:[3,6,8,9,8,6,4,2,1],tail:'asymmetric',tailSz:12,
+    diet:['sardine','mackerel','parrotfish','tang','grouper','barracuda','turtle'],preds:[],
+    al:0,co:0,sep:1.0,ev:0,fo:1.5,maxAge:15000
+  },
+  manta:{
+    type:'manta',bType:'filter',mass:40,speed:1.2,maxF:0.03,sight:100,
+    color:'#304050',under:'#d0e0e8',accent:'#203040',
+    len:5,sLen:8,w:[4,12,18,12,3],tail:'none',
+    diet:['zooplankton'],preds:[],
+    al:0,co:0,sep:2.0,ev:0,fo:1.0,maxAge:18000
+  },
+  jellyfish:{
+    type:'jellyfish',bType:'drifter',mass:2,speed:0.4,maxF:0.02,sight:10,
+    color:'rgba(220,120,200,0.6)',under:'rgba(240,160,220,0.4)',accent:'#c060a0',
+    bellR:8,tentLen:18,
+    diet:['zooplankton'],preds:['turtle'],
+    maxAge:4000
+  },
+  turtle:{
+    type:'turtle',bType:'visitor',mass:25,speed:1.0,maxF:0.04,sight:80,
+    color:'#408050',under:'#90c0a0',accent:'#2a5535',
+    len:5,sLen:8,w:[3,6,8,5,2],tail:'fan',tailSz:3,
+    diet:['jellyfish','algae'],preds:['shark'],
+    al:0,co:0,sep:1.0,ev:1.5,fo:1.0,maxAge:20000
+  },
+  crab:{
+    type:'crab',bType:'detritivore',mass:3,speed:0.5,maxF:0.1,sight:100,
+    color:'#ff6b6b',under:'#cc4b4b',accent:'#aa3030',
+    diet:['detritus'],preds:['grouper'],maxAge:4000
+  }
+};
+
+// ===== ENTITY =====
+class Entity {
+  constructor(key,x,y){
+    this.sp=SP[key];this.type=key;
+    this.pos=v2(x,y);
+    this.vel=v2(rand(-1,1),rand(-1,1)).normalize().mult(this.sp.speed||0.5);
+    this.acc=v2();
+    this.mass=this.sp.mass;
+    this.maxMass=this.sp.mass*2.5;
+    this.z=rand(0.2,0.8);
+    this.spine=[];
+    if(this.sp.len){
+      for(let i=0;i<this.sp.len;i++)this.spine.push(v2(x,y));
+    }
+    this.swimCycle=rand(0,Math.PI*2);
+    this.state='wander';
+    this.dead=false;
+    this.burstTimer=0;
+    this.mouthOpen=false;
+    this.age=0;
+    this.boldness=rand(0.6,1.0);
+    this.homePos=v2(x,y);
+    this.pulseCycle=rand(0,Math.PI*2);
+  }
+  applyForce(f){this.acc.add(f)}
+  update(sim){
+    if(this.dead)return;
+    this.age++;
+    // Metabolism
+    let met=0.001*(this.mass/this.sp.mass);
+    if(this.state==='hunt'||this.state==='flee')met*=3;
+    this.mass-=met;
+    sim.grid.addN(this.pos.x,this.pos.y,met);
+    // Starvation or old age
+    if(this.mass<=this.sp.mass*0.3||this.age>this.sp.maxAge*(0.8+this.boldness*0.4)){
+      this.die(sim);return;
+    }
+    // Reproduction via mass splitting
+    if(this.mass>this.maxMass){
+      this.mass*=0.5;
+      let child=new Entity(this.type,this.pos.x+rand(-5,5),this.pos.y+rand(-5,5));
+      child.vel=this.vel.copy().mult(-1);
+      child.boldness=clamp(this.boldness+rand(-0.1,0.1),0.3,1.0);
+      sim.entities.push(child);
+      sim.spawnPart(this.pos.x,this.pos.y,5,'#ffffff');
+    }
+    // Physics
+    let spd=this.vel.mag();
+    let lim=this.sp.speed||0.5;
+    if(this.burstTimer>0){lim=this.sp.burst||lim;this.burstTimer--;this.swimCycle+=0.3}
+    else this.swimCycle+=spd*0.1;
+    this.vel.add(this.acc);this.vel.limit(lim);
+    this.pos.add(this.vel);
+    this.pos.x=wrapX(this.pos.x);
+    if(this.type==='crab'){this.pos.y=FLOOR_Y;this.vel.y=0}
+    else{
+      if(this.pos.y<20){this.pos.y=20;this.vel.y*=-1}
+      if(this.pos.y>FLOOR_Y){this.pos.y=FLOOR_Y;this.vel.y*=-1}
+    }
+    this.acc.set(0,0);
+    // IK Spine
+    if(this.spine.length>0){
+      let dir=this.vel.copy().normalize();
+      let wAmp=(this.sp.w[0]*0.8)*(spd/(this.sp.speed||1));
+      let wave=Math.sin(this.swimCycle)*wAmp;
+      let perp=v2(-dir.y,dir.x);
+      this.spine[0].x=this.pos.x+perp.x*wave;
+      this.spine[0].y=this.pos.y+perp.y*wave;
+      for(let i=1;i<this.spine.length;i++){
+        let dx=this.spine[i-1].x-this.spine[i].x;
+        let dy=this.spine[i-1].y-this.spine[i].y;
+        if(Math.abs(dx)>W/2){this.spine[i].x=this.spine[i-1].x;dx=0}
+        let d=Math.sqrt(dx*dx+dy*dy);
+        if(d>this.sp.sLen){
+          let diff=d-this.sp.sLen;
+          this.spine[i].x+=dx/d*diff;
+          this.spine[i].y+=dy/d*diff;
+        }
+      }
+    }
+    this.mouthOpen=false;
+  }
+  die(sim){
+    this.dead=true;
+    sim.spawnDet(this.pos.x,this.pos.y,this.mass);
+    sim.spawnPart(this.pos.x,this.pos.y,3,'#ff8888');
+  }
+}
+
+// ===== AI =====
+function updateAI(sim){
+  for(let e of sim.entities){
+    if(e.dead)continue;
+    // Special types
+    if(e.type==='crab'){crabAI(e,sim);continue}
+    if(e.type==='jellyfish'){jellyAI(e,sim);continue}
+
+    let nb=sim.spatial.query(e.pos.x,e.pos.y,e.sp.sight);
+    let ali=v2(),coh=v2(),sep=v2(),evd=v2(),hunt=v2();
+    let nAli=0,nCoh=0,nSep=0;
+    let predNear=false;
+    let closestPrey=null,closestPreyD=Infinity;
+    let curCo=e.sp.co,curSep=e.sp.sep;
+
+    for(let n of nb){
+      if(n===e||n.dead)continue;
+      let d=torusDist(e.pos,n.pos);
+      if(d===0)continue;
+      // Same species boids
+      if(n.type===e.type){
+        ali.add(n.vel);nAli++;
+        coh.add(n.pos);nCoh++;
+        if(d<(e.sp.sLen||4)*4){
+          let diff=v2(torusDx(e.pos.x,n.pos.x),e.pos.y-n.pos.y).normalize().div(d);
+          sep.add(diff);nSep++;
+        }
+      }
+      // Predators
+      if(e.sp.preds&&e.sp.preds.includes(n.type)){
+        predNear=true;
+        let diff=v2(torusDx(e.pos.x,n.pos.x),e.pos.y-n.pos.y).normalize().div(d);
+        evd.add(diff);
+        // Bait ball: sardines clump tight when predator near
+        if(e.type==='sardine'){curCo=3.0;curSep=0.5;e.burstTimer=10}
+      }
+      // Prey
+      if(e.sp.diet&&e.sp.diet.includes(n.type)){
+        if(d<closestPreyD){closestPreyD=d;closestPrey=n}
+      }
+    }
+
+    e.state=predNear?'flee':(closestPrey?'hunt':'wander');
+
+    // Apply boids forces
+    if(nAli>0){
+      ali.div(nAli).normalize().mult(e.sp.speed).sub(e.vel).limit(e.sp.maxF);
+      e.applyForce(ali.mult(e.sp.al));
+    }
+    if(nCoh>0){
+      coh.div(nCoh);
+      let desired=v2(torusDx(coh.x,e.pos.x),coh.y-e.pos.y).normalize().mult(e.sp.speed);
+      e.applyForce(desired.sub(e.vel).limit(e.sp.maxF).mult(curCo));
+    }
+    if(nSep>0){
+      sep.div(nSep).normalize().mult(e.sp.speed).sub(e.vel).limit(e.sp.maxF);
+      e.applyForce(sep.mult(curSep));
+    }
+    if(evd.magSq()>0){
+      evd.normalize().mult(e.sp.speed).sub(e.vel).limit(e.sp.maxF*2);
+      e.applyForce(evd.mult(e.sp.ev));
+    }
+
+    // Hunting
+    if(closestPrey&&!predNear){
+      let desired=v2(torusDx(closestPrey.pos.x,e.pos.x),closestPrey.pos.y-e.pos.y).normalize().mult(e.sp.speed);
+      e.applyForce(desired.sub(e.vel).limit(e.sp.maxF).mult(e.sp.fo));
+      if(closestPreyD<(e.sp.sLen||5)*3){
+        e.mouthOpen=true;
+        if(e.sp.burst)e.burstTimer=20;
+        if(closestPreyD<10){
+          e.mass+=closestPrey.mass;
+          closestPrey.die(sim);
+          sim.detritus.pop(); // remove auto-spawned detritus since we absorbed it
+          sim.spawnPart(closestPrey.pos.x,closestPrey.pos.y,3,'#ff4444');
+        }
+      }
+    }
+
+    // === Species-specific behaviors ===
+    let bt=e.sp.bType;
+
+    // Schoolers eat zooplankton
+    if(bt==='schooler'&&!closestPrey&&!predNear){
+      for(let z of sim.zoo){
+        if(!z.on)continue;
+        if(torusDist(e.pos,z.pos)<15){z.on=false;e.mass+=z.mass;e.mouthOpen=true;break}
+      }
+    }
+
+    // Territorial: chase same-species intruders, stay near home
+    if(bt==='territorial'){
+      let hd=torusDist(e.pos,e.homePos);
+      if(hd>e.sp.terr){
+        let hf=v2(torusDx(e.homePos.x,e.pos.x),e.homePos.y-e.pos.y).normalize().mult(0.08);
+        e.applyForce(hf);
+      }
+      // Feed on zoo near reef
+      if(e.pos.y>H-80){
+        for(let z of sim.zoo){
+          if(!z.on)continue;
+          if(torusDist(e.pos,z.pos)<12){z.on=false;e.mass+=z.mass;break}
+        }
+      }
+    }
+
+    // Symbiont: stay near anemone
+    if(bt==='symbiont'){
+      let nearA=null,nearAD=Infinity;
+      for(let a of sim.anemones){
+        let d=torusDist(e.pos,a);
+        if(d<nearAD){nearAD=d;nearA=a}
+      }
+      if(nearA){
+        if(predNear){
+          // Flee INTO anemone
+          let af=v2(torusDx(nearA.x,e.pos.x),nearA.y-e.pos.y).normalize().mult(0.2);
+          e.applyForce(af);
+        }else if(nearAD>nearA.r+5){
+          let af=v2(torusDx(nearA.x,e.pos.x),nearA.y-e.pos.y).normalize().mult(0.05);
+          e.applyForce(af);
+        }
+      }
+      // Eat nearby zoo
+      for(let z of sim.zoo){
+        if(!z.on)continue;
+        if(torusDist(e.pos,z.pos)<10){z.on=false;e.mass+=z.mass;break}
+      }
+    }
+
+    // Grazers eat algae from grid near floor
+    if(bt==='grazer'){
+      if(e.pos.y>H-60){
+        let eaten=sim.grid.eatP(e.pos.x,e.pos.y,0.5);
+        if(eaten>0){e.mass+=eaten;e.mouthOpen=true}
+      }
+      if(e.state==='wander')e.applyForce(v2(0,0.02));
+    }
+
+    // Cleaner wrasse: approach large fish
+    if(bt==='cleaner'){
+      let client=null,clientD=Infinity;
+      for(let n of nb){
+        if(n===e||n.dead||n.type==='wrasse')continue;
+        if(n.mass>8){let d=torusDist(e.pos,n.pos);if(d<clientD){clientD=d;client=n}}
+      }
+      if(client&&clientD<40){
+        let cf=v2(torusDx(client.pos.x,e.pos.x),client.pos.y-e.pos.y).normalize().mult(0.08);
+        e.applyForce(cf);
+        if(clientD<8){
+          e.mass+=0.01; // parasites
+          client.mass=Math.min(client.mass+0.005,client.maxMass);
+          sim.grid.addN(e.pos.x,e.pos.y,0.005); // small N cost
+          e.mouthOpen=true;
+        }
+      }
+    }
+
+    // Ambush: hover near floor
+    if(bt==='ambush'&&e.state==='wander'){
+      if(e.pos.y<FLOOR_Y-30)e.applyForce(v2(0,0.05));
+      e.vel.mult(0.95);
+    }
+
+    // Filter feeder (manta): eat zooplankton continuously, follow blooms
+    if(bt==='filter'){
+      for(let z of sim.zoo){
+        if(!z.on)continue;
+        if(torusDist(e.pos,z.pos)<20){z.on=false;e.mass+=z.mass}
+      }
+      // Gentle forward cruise
+      if(e.vel.mag()<e.sp.speed*0.3)e.applyForce(v2(e.vel.x>0?0.02:-0.02,0));
+    }
+
+    // Visitor (turtle): eat jellyfish + algae
+    if(bt==='visitor'){
+      // Hunt jellyfish
+      if(!closestPrey){
+        for(let n of nb){
+          if(n.type==='jellyfish'&&!n.dead){
+            let d=torusDist(e.pos,n.pos);
+            if(d<e.sp.sight){
+              let hf=v2(torusDx(n.pos.x,e.pos.x),n.pos.y-e.pos.y).normalize().mult(0.05);
+              e.applyForce(hf);
+              if(d<12){n.die(sim);e.mass+=n.mass;sim.detritus.pop();break}
+            }
+          }
+        }
+      }
+      // Also graze algae
+      if(e.pos.y>H-60){
+        let eaten=sim.grid.eatP(e.pos.x,e.pos.y,0.3);
+        if(eaten>0)e.mass+=eaten;
+      }
+    }
+  }
+}
+
+function crabAI(c,sim){
+  let best=null,bestD=Infinity;
+  for(let d of sim.detritus){
+    if(!d.on)continue;
+    let dist=torusDist(c.pos,d.pos);
+    if(dist<bestD){bestD=dist;best=d}
+  }
+  if(best){
+    if(bestD<10){
+      c.mass+=best.mass;best.on=false;c.swimCycle+=0.5;
+      sim.spawnPart(c.pos.x,c.pos.y,2,'#c8a060');
+    }else{
+      c.applyForce(v2(Math.sign(torusDx(best.pos.x,c.pos.x))*0.05,0));
+    }
+  }else{
+    if(Math.random()<0.01)c.applyForce(v2(rand(-0.1,0.1),0));
+  }
+  c.vel.y=0;
+}
+
+function jellyAI(e,sim){
+  // Pulse movement
+  e.pulseCycle+=0.03;
+  let pulse=Math.sin(e.pulseCycle);
+  e.vel.y+=(pulse>0?-0.05:0.02);
+  e.vel.x+=rand(-0.02,0.02);
+  e.vel.limit(e.sp.speed);
+  e.pos.add(e.vel);
+  e.pos.x=wrapX(e.pos.x);
+  e.pos.y=clamp(e.pos.y,30,FLOOR_Y-20);
+  // Eat zooplankton on contact
+  for(let z of sim.zoo){
+    if(!z.on)continue;
+    if(torusDist(e.pos,z.pos)<e.sp.bellR+5){z.on=false;e.mass+=z.mass;break}
+  }
+  // Metabolism + aging
+  e.age++;
+  let met=0.0005*e.mass;
+  e.mass-=met;sim.grid.addN(e.pos.x,e.pos.y,met);
+  if(e.mass<e.sp.mass*0.3||e.age>e.sp.maxAge){e.die(sim)}
+  // Reproduce
+  if(e.mass>e.sp.mass*2.5){
+    e.mass*=0.5;
+    let child=new Entity('jellyfish',e.pos.x+rand(-10,10),e.pos.y+rand(-10,10));
+    sim.entities.push(child);
+  }
+}
+
+// ===== ENGINE =====
+class LivingOcean {
+  constructor(){
+    this.cv=document.getElementById('c');
+    this.cv.width=W;this.cv.height=H;
+    this.ctx=this.cv.getContext('2d',{alpha:false});
+    this.ctx.imageSmoothingEnabled=false;
+    this.tick=0;this.tod=0;this.sun=1;
+    this.grid=new GridEco();
+    this.spatial=new SpatialHash(50);
+    this.entities=[];
+    this.zoo=[];for(let i=0;i<1000;i++)this.zoo.push({pos:v2(),on:false,mass:0});
+    this.detritus=[];for(let i=0;i<500;i++)this.detritus.push({pos:v2(),on:false,mass:0});
+    this.particles=[];for(let i=0;i<600;i++)this.particles.push({pos:v2(),vel:v2(),life:0,color:''});
+    this.anemones=[];
+    this.cleanStations=[];
+    this.genScenery();
+    this.initPop();
+    // Pop tracking
+    this.popHist={};
+    for(let k in SP)this.popHist[k]=[];
+    this.popCounts={};
+  }
+
+  genScenery(){
+    // Background rock layers
+    this.bgLayers=[];
+    let r1=[];for(let i=0;i<=W;i+=40)r1.push({x:i,y:H-rand(50,150)});
+    this.bgLayers.push({color:'#082342',pts:r1});
+    let r2=[];for(let i=0;i<=W;i+=25)r2.push({x:i,y:H-rand(20,80)});
+    this.bgLayers.push({color:'#133a5c',pts:r2});
+    // Coral patches (colored)
+    this.corals=[];
+    for(let i=0;i<20;i++){
+      this.corals.push({
+        x:rand(20,W-20),y:FLOOR_Y-rand(0,5),
+        h:rand(8,25),w:rand(6,15),
+        color:pick(['#e06080','#e08040','#8060c0','#c0a040','#40b0a0']),
+        type:pick(['branch','brain','fan'])
+      });
+    }
+    // Kelp
+    this.kelps=[];
+    for(let i=0;i<15;i++)this.kelps.push({x:rand(0,W),y:H,len:rand(5,12)});
+    // Anemones
+    for(let i=0;i<5;i++){
+      this.anemones.push({x:rand(50,W-50),y:FLOOR_Y-rand(0,5),r:rand(10,18)});
+    }
+    // Cleaning stations
+    for(let i=0;i<3;i++){
+      this.cleanStations.push({x:rand(80,W-80),y:FLOOR_Y-rand(15,40)});
+    }
+  }
+
+  initPop(){
+    let spawn=(type,n)=>{
+      for(let i=0;i<n;i++){
+        let sp=SP[type];
+        let y=type==='crab'?FLOOR_Y:rand(50,H-50);
+        let e=new Entity(type,rand(0,W),y);
+        this.entities.push(e);
+      }
+    };
+    spawn('sardine',180);
+    spawn('damselfish',15);
+    spawn('clownfish',8);
+    spawn('tang',15);
+    spawn('parrotfish',12);
+    spawn('wrasse',8);
+    spawn('mackerel',20);
+    spawn('barracuda',5);
+    spawn('grouper',6);
+    spawn('shark',3);
+    spawn('manta',2);
+    spawn('jellyfish',10);
+    spawn('turtle',3);
+    spawn('crab',12);
+    // Deduct mass from nutrients
+    let spawnedMass=0;
+    for(let e of this.entities)spawnedMass+=e.mass;
+    let perCell=spawnedMass/this.grid.len;
+    for(let i=0;i<this.grid.len;i++)this.grid.N[i]=Math.max(0.1,this.grid.N[i]-perCell);
+  }
+
+  spawnDet(x,y,mass){
+    let d=this.detritus.find(d=>!d.on);
+    if(d){d.on=true;d.pos.set(x,y);d.mass=mass}
+    else this.grid.addN(x,y,mass);
+  }
+  spawnPart(x,y,n,col){
+    for(let i=0;i<n;i++){
+      let p=this.particles.find(p=>p.life<=0);
+      if(p){p.pos.set(x,y);p.vel.set(rand(-1,1),rand(-1,1));p.life=rand(20,40);p.color=col}
+    }
+  }
+
+  update(){
+    this.tick++;
+    this.tod=0.17;
+    this.sun=0.85;
+    this.nightFac=0;
+
+    this.grid.update(this.sun);
+
+    // Zooplankton
+    let activeZ=0;
+    let targetY=this.sun>0.5?H-50:50; // Vertical migration
+    for(let z of this.zoo){
+      if(z.on){
+        activeZ++;
+        z.pos.y+=Math.sign(targetY-z.pos.y)*0.5+rand(-1,1);
+        z.pos.x=wrapX(z.pos.x+rand(-1,1));
+        z.pos.y=clamp(z.pos.y,10,H-10);
+        let eaten=this.grid.eatP(z.pos.x,z.pos.y,0.05);
+        z.mass+=eaten;
+        z.mass-=0.01;
+        this.grid.addN(z.pos.x,z.pos.y,0.01);
+        if(z.mass<0.1){z.on=false;this.grid.addN(z.pos.x,z.pos.y,z.mass)}
+        else if(z.mass>1.0){
+          let child=this.zoo.find(c=>!c.on);
+          if(child){z.mass*=0.5;child.on=true;child.pos.set(z.pos.x,z.pos.y);child.mass=z.mass}
+        }
+      }
+    }
+    // Spawn zoo from P
+    if(activeZ<this.zoo.length&&Math.random()<0.2){
+      let maxP=0,mx=0,my=0;
+      for(let i=0;i<10;i++){
+        let rx=rand(0,W),ry=rand(0,H);
+        let p=this.grid.P[this.grid.idx(rx,ry)];
+        if(p>maxP){maxP=p;mx=rx;my=ry}
+      }
+      if(maxP>1.0){
+        let z=this.zoo.find(z=>!z.on);
+        if(z){z.on=true;z.pos.set(mx,my);z.mass=this.grid.eatP(mx,my,0.5)}
+      }
+    }
+
+    // Detritus
+    for(let d of this.detritus){
+      if(!d.on)continue;
+      d.pos.y+=0.5;
+      if(d.pos.y>=FLOOR_Y){
+        d.pos.y=FLOOR_Y;
+        let decay=d.mass*0.01;
+        this.grid.addN(d.pos.x,d.pos.y,decay);
+        d.mass-=decay;
+        if(d.mass<=0.1){d.on=false;this.grid.addN(d.pos.x,d.pos.y,d.mass)}
+      }
+    }
+
+    // Spatial hash + entities
+    this.spatial.clear();
+    for(let i=this.entities.length-1;i>=0;i--){
+      if(this.entities[i].dead)this.entities.splice(i,1);
+      else this.spatial.insert(this.entities[i]);
+    }
+
+    updateAI(this);
+    for(let e of this.entities)e.update(this);
+
+    // Particles
+    for(let p of this.particles){
+      if(p.life>0){p.pos.add(p.vel);p.vel.mult(0.95);p.life--}
+    }
+
+    // Marine snow
+    if(Math.random()<0.3){
+      this.spawnPart(rand(0,W),rand(-5,5),1,'rgba(200,210,220,0.3)');
+      let p=this.particles.find(p=>p.life>0&&p.vel.y<0.5);
+      if(p)p.vel.set(rand(-0.1,0.1),rand(0.3,0.8));
+    }
+
+    // Population tracking
+    if(this.tick%60===0){
+      for(let k in SP)this.popCounts[k]=0;
+      for(let e of this.entities)if(!e.dead)this.popCounts[e.type]++;
+      for(let k in SP){
+        this.popHist[k].push(this.popCounts[k]||0);
+        if(this.popHist[k].length>200)this.popHist[k].shift();
+      }
+
+      // Immigration for extinct species (soft safety net)
+      for(let k in SP){
+        if((this.popCounts[k]||0)===0&&Math.random()<0.02){
+          let sp=SP[k];
+          let y=k==='crab'?FLOOR_Y:rand(50,H-50);
+          this.entities.push(new Entity(k,rand(0,W),y));
+        }
+      }
+    }
+  }
+
+  // ===== RENDER =====
+  render(){
+    let ctx=this.ctx;
+
+    // Background gradient
+    let skyR=lerpN(1,20,this.sun),skyG=lerpN(10,100,this.sun),skyB=lerpN(21,165,this.sun);
+    let grd=ctx.createLinearGradient(0,0,0,H);
+    grd.addColorStop(0,`rgb(${skyR|0},${skyG|0},${skyB|0})`);
+    grd.addColorStop(1,'#010a15');
+    ctx.fillStyle=grd;ctx.fillRect(0,0,W,H);
+
+    // Rock layers
+    for(let l of this.bgLayers){
+      ctx.fillStyle=l.color;ctx.beginPath();ctx.moveTo(0,H);
+      for(let p of l.pts)ctx.lineTo(p.x,p.y);
+      ctx.lineTo(W,H);ctx.fill();
+    }
+
+    // Sand floor
+    ctx.fillStyle='#1a1510';ctx.fillRect(0,FLOOR_Y,W,H-FLOOR_Y);
+    // Sand texture
+    ctx.fillStyle='#231e18';
+    for(let x=0;x<W;x+=3)if(Math.random()<0.3)ctx.fillRect(x,FLOOR_Y+randI(0,3),2,1);
+
+    // Coral
+    for(let c of this.corals)this.renderCoral(ctx,c);
+
+    // Phyto grid
+    if(this.sun>0.1){
+      ctx.globalCompositeOperation='lighter';
+      for(let i=0;i<this.grid.len;i++){
+        let p=this.grid.P[i];
+        if(p>0.5){
+          let x=(i%this.grid.cols)*this.grid.cs;
+          let y=Math.floor(i/this.grid.cols)*this.grid.cs;
+          ctx.fillStyle=`rgba(80,255,120,${Math.min(p*0.02,0.15)})`;
+          ctx.fillRect(x,y,this.grid.cs,this.grid.cs);
+        }
+      }
+      ctx.globalCompositeOperation='source-over';
+    }
+
+    // Kelp
+    this.renderKelp(ctx);
+
+    // Anemones
+    this.renderAnemones(ctx);
+
+    // Detritus
+    ctx.fillStyle='#6b4f3f';
+    for(let d of this.detritus)if(d.on)ctx.fillRect(d.pos.x|0,d.pos.y|0,3,3);
+
+    // Zooplankton
+    let zCol=this.sun<0.3;
+    ctx.fillStyle=zCol?'#66eeee':'#a6dbee';
+    if(zCol)ctx.globalCompositeOperation='lighter';
+    for(let z of this.zoo){
+      if(z.on){let s=Math.max(1,z.mass|0);ctx.fillRect(z.pos.x|0,z.pos.y|0,s,s)}
+    }
+    ctx.globalCompositeOperation='source-over';
+
+    // Entities sorted by depth
+    let sorted=[...this.entities].sort((a,b)=>a.z-b.z);
+    for(let e of sorted){
+      if(e.dead)continue;
+      if(e.type==='crab')this.renderCrab(ctx,e);
+      else if(e.type==='jellyfish')this.renderJelly(ctx,e);
+      else this.renderFish(ctx,e);
+    }
+
+    // Particles
+    for(let p of this.particles){
+      if(p.life>0){
+        ctx.fillStyle=p.color;
+        ctx.fillRect(p.pos.x|0,p.pos.y|0,2,2);
+      }
+    }
+
+    // God rays
+    this.renderGodRays(ctx);
+    // Caustics
+    this.renderCaustics(ctx);
+    // Surface shimmer
+    this.renderSurface(ctx);
+    // Depth fog
+    this.renderDepthFog(ctx);
+    // Night
+    this.renderNight(ctx);
+    // HUD
+    this.renderHUD(ctx);
+  }
+
+  renderCoral(ctx,c){
+    let col=c.color;
+    for(let dy=0;dy<c.h;dy++){
+      let t=dy/c.h;
+      let rw;
+      if(c.type==='branch')rw=Math.max(1,c.w*(1-t)*(0.5+Math.sin(dy*1.5)*0.3));
+      else if(c.type==='brain')rw=c.w*Math.sin(t*Math.PI)*0.9;
+      else rw=c.w*Math.sin(t*Math.PI)*0.7*(1+t*0.3);
+      ctx.fillStyle=col;
+      ctx.fillRect((c.x-rw/2)|0,c.y-dy,Math.max(1,rw|0),1);
+    }
+  }
+
+  renderKelp(ctx){
+    for(let k of this.kelps){
+      ctx.strokeStyle='#1b4f34';ctx.lineWidth=3;
+      ctx.beginPath();ctx.moveTo(k.x,k.y);
+      let kx=k.x,ky=k.y;
+      for(let i=0;i<k.len;i++){
+        kx+=Math.sin(this.tick*0.02+k.x*0.1+i*0.5)*2.5;
+        ky-=10;
+        ctx.lineTo(kx,ky);
+      }
+      ctx.stroke();
+      // Leaf blobs
+      ctx.fillStyle='#2a6b48';
+      let lx=k.x,ly=k.y;
+      for(let i=0;i<k.len;i++){
+        lx+=Math.sin(this.tick*0.02+k.x*0.1+i*0.5)*2.5;ly-=10;
+        if(i%2===0){
+          let dir=i%4<2?-1:1;
+          ctx.fillRect((lx+dir*3)|0,ly|0,4,3);
+        }
+      }
+    }
+    ctx.lineWidth=1;
+  }
+
+  renderAnemones(ctx){
+    for(let a of this.anemones){
+      let nT=14;
+      for(let i=0;i<nT;i++){
+        let angle=-Math.PI/2+((i/(nT-1))-0.5)*Math.PI*0.9;
+        let len=a.r+Math.sin(this.tick*0.04+i*0.8)*2;
+        // Tentacle
+        ctx.strokeStyle='rgba(200,60,120,0.6)';ctx.lineWidth=2;
+        ctx.beginPath();ctx.moveTo(a.x,a.y);
+        for(let l=0;l<len;l+=2){
+          let sway=Math.sin(this.tick*0.05+i*0.5+l*0.2)*l*0.12;
+          ctx.lineTo(a.x+Math.cos(angle)*l+sway,a.y+Math.sin(angle)*l);
+        }
+        ctx.stroke();
+      }
+      // Tips
+      ctx.fillStyle='#ff80b0';
+      for(let i=0;i<nT;i++){
+        let angle=-Math.PI/2+((i/(nT-1))-0.5)*Math.PI*0.9;
+        let len=a.r+Math.sin(this.tick*0.04+i*0.8)*2;
+        let sway=Math.sin(this.tick*0.05+i*0.5+len*0.2)*len*0.12;
+        ctx.fillRect((a.x+Math.cos(angle)*len+sway)|0,(a.y+Math.sin(angle)*len)|0,2,2);
+      }
+      // Base
+      ctx.fillStyle='#802050';
+      ctx.fillRect(a.x-a.r*0.6,a.y,a.r*1.2,4);
+    }
+    ctx.lineWidth=1;
+  }
+
+  // ===== FISH RENDERER =====
+  renderFish(ctx,e){
+    if(!e.spine||e.spine.length<2)return;
+    ctx.globalAlpha=0.5+e.z*0.5;
+    let spine=e.spine,w=e.sp.w,sp=e.sp;
+    let dir=e.vel.copy().normalize();
+
+    const getNorm=(i)=>{
+      let p1,p2;
+      if(i===0){p1=spine[0];p2=spine[1]}
+      else if(i===spine.length-1){p1=spine[i-1];p2=spine[i]}
+      else{p1=spine[i-1];p2=spine[i+1]}
+      let dx=p1.x-p2.x,dy=p1.y-p2.y;
+      if(Math.abs(dx)>W/2)dx=Math.sign(dx);
+      let len=Math.sqrt(dx*dx+dy*dy)||1;
+      return{x:-dy/len,y:dx/len};
+    };
+
+    // Body polygon
+    ctx.fillStyle=sp.color;ctx.beginPath();
+    for(let i=0;i<spine.length;i++){
+      let n=getNorm(i);
+      ctx.lineTo((spine[i].x+n.x*w[i])|0,(spine[i].y+n.y*w[i])|0);
+    }
+    for(let i=spine.length-1;i>=0;i--){
+      let n=getNorm(i);
+      ctx.lineTo((spine[i].x-n.x*w[i])|0,(spine[i].y-n.y*w[i])|0);
+    }
+    ctx.fill();
+
+    // Underbelly
+    ctx.fillStyle=sp.under;ctx.beginPath();
+    for(let i=1;i<spine.length-1;i++){
+      let n=getNorm(i);
+      ctx.lineTo((spine[i].x-n.x*w[i]*0.3)|0,(spine[i].y-n.y*w[i]*0.3)|0);
+    }
+    for(let i=spine.length-2;i>=1;i--){
+      let n=getNorm(i);
+      ctx.lineTo((spine[i].x-n.x*w[i])|0,(spine[i].y-n.y*w[i])|0);
+    }
+    ctx.fill();
+
+    // === TAIL ===
+    let tail=spine[spine.length-1];
+    let tailN=getNorm(spine.length-1);
+    let pre=spine[spine.length-2];
+    let tsz=sp.tailSz||4;
+
+    if(sp.tail==='forked'){
+      ctx.fillStyle=sp.under;ctx.beginPath();
+      ctx.moveTo(pre.x,pre.y);
+      ctx.lineTo((tail.x-dir.x*tsz+tailN.x*tsz)|0,(tail.y-dir.y*tsz+tailN.y*tsz)|0);
+      ctx.lineTo((tail.x+dir.x*2)|0,(tail.y+dir.y*2)|0);
+      ctx.lineTo((tail.x-dir.x*tsz-tailN.x*tsz)|0,(tail.y-dir.y*tsz-tailN.y*tsz)|0);
+      ctx.fill();
+    }else if(sp.tail==='fan'){
+      ctx.fillStyle=e.type==='tang'?sp.accent:sp.color;
+      ctx.beginPath();ctx.moveTo(pre.x,pre.y);
+      ctx.lineTo((tail.x-dir.x*tsz+tailN.x*tsz)|0,(tail.y-dir.y*tsz+tailN.y*tsz)|0);
+      ctx.lineTo((tail.x-dir.x*tsz*0.8)|0,(tail.y-dir.y*tsz*0.8)|0);
+      ctx.lineTo((tail.x-dir.x*tsz-tailN.x*tsz)|0,(tail.y-dir.y*tsz-tailN.y*tsz)|0);
+      ctx.fill();
+    }else if(sp.tail==='asymmetric'){
+      ctx.fillStyle=sp.color;ctx.beginPath();
+      ctx.moveTo(pre.x,pre.y);
+      ctx.lineTo((tail.x-dir.x*tsz+tailN.x*tsz*1.2)|0,(tail.y-dir.y*tsz+tailN.y*tsz*1.2)|0);
+      ctx.lineTo(tail.x,tail.y);
+      ctx.lineTo((tail.x-dir.x*tsz*0.5-tailN.x*tsz*0.6)|0,(tail.y-dir.y*tsz*0.5-tailN.y*tsz*0.6)|0);
+      ctx.fill();
+    }else if(sp.tail==='rounded'){
+      ctx.fillStyle=sp.color;ctx.beginPath();
+      ctx.moveTo(pre.x,pre.y);
+      ctx.lineTo((tail.x-dir.x*tsz+tailN.x*tsz*0.8)|0,(tail.y-dir.y*tsz+tailN.y*tsz*0.8)|0);
+      ctx.lineTo((tail.x-dir.x*tsz*1.2)|0,(tail.y-dir.y*tsz*1.2)|0);
+      ctx.lineTo((tail.x-dir.x*tsz-tailN.x*tsz*0.8)|0,(tail.y-dir.y*tsz-tailN.y*tsz*0.8)|0);
+      ctx.fill();
+    }
+
+    // === DORSAL FIN ===
+    if(sp.dorsal||e.type==='shark'){
+      let dIdx=Math.min(2,spine.length-2);
+      let dSeg=spine[dIdx];let dN=getNorm(dIdx);
+      let dh=sp.dorsalH||6;
+      ctx.fillStyle=sp.color;ctx.beginPath();
+      ctx.moveTo((dSeg.x+dN.x*w[dIdx])|0,(dSeg.y+dN.y*w[dIdx])|0);
+      ctx.lineTo((dSeg.x-dir.x*dh*1.5+dN.x*dh)|0,(dSeg.y-dir.y*dh*1.5+dN.y*dh)|0);
+      ctx.lineTo(spine[dIdx+1].x|0,spine[dIdx+1].y|0);
+      ctx.fill();
+    }
+
+    // === SHARK PECTORAL FINS ===
+    if(e.type==='shark'){
+      let pSeg=spine[2];let pN=getNorm(2);
+      ctx.fillStyle=sp.color;ctx.beginPath();
+      ctx.moveTo(pSeg.x,pSeg.y);
+      ctx.lineTo((pSeg.x+pN.x*14-dir.x*6)|0,(pSeg.y+pN.y*14-dir.y*6)|0);
+      ctx.lineTo(spine[3].x,spine[3].y);ctx.fill();
+      ctx.beginPath();ctx.moveTo(pSeg.x,pSeg.y);
+      ctx.lineTo((pSeg.x-pN.x*14-dir.x*6)|0,(pSeg.y-pN.y*14-dir.y*6)|0);
+      ctx.lineTo(spine[3].x,spine[3].y);ctx.fill();
+    }
+
+    // === MANTA WINGS ===
+    if(e.type==='manta'){
+      let wingFlap=Math.sin(this.tick*0.04+e.pulseCycle)*3;
+      for(let i=1;i<spine.length-1;i++){
+        let n=getNorm(i);
+        ctx.fillStyle=sp.under;
+        ctx.fillRect((spine[i].x-n.x*w[i]*0.8)|0,(spine[i].y-n.y*w[i]*0.8+wingFlap)|0,3,2);
+        ctx.fillRect((spine[i].x+n.x*w[i]*0.8)|0,(spine[i].y+n.y*w[i]*0.8-wingFlap)|0,3,2);
+      }
+    }
+
+    // === TURTLE SHELL ===
+    if(e.type==='turtle'){
+      let cSeg=spine[2];let cN=getNorm(2);
+      ctx.fillStyle=sp.accent;
+      ctx.beginPath();
+      ctx.arc(cSeg.x,cSeg.y,w[2]*1.1,0,Math.PI*2);
+      ctx.fill();
+      // Shell pattern
+      ctx.fillStyle=sp.color;
+      ctx.fillRect((cSeg.x-2)|0,(cSeg.y-2)|0,4,4);
+      // Flippers
+      let flapA=Math.sin(this.tick*0.06+e.swimCycle)*0.5;
+      ctx.fillStyle=sp.color;
+      ctx.fillRect((cSeg.x+cN.x*8+Math.cos(flapA)*3)|0,(cSeg.y+cN.y*8+Math.sin(flapA)*3)|0,4,2);
+      ctx.fillRect((cSeg.x-cN.x*8-Math.cos(flapA)*3)|0,(cSeg.y-cN.y*8-Math.sin(flapA)*3)|0,4,2);
+    }
+
+    // === CLOWNFISH WHITE BANDS ===
+    if(e.type==='clownfish'){
+      ctx.fillStyle='#ffffff';
+      for(let bi of[1,2]){
+        if(bi<spine.length){
+          let n=getNorm(bi);
+          ctx.fillRect((spine[bi].x-n.x*w[bi]-1)|0,(spine[bi].y-n.y*w[bi]-1)|0,2,w[bi]*2+2);
+        }
+      }
+    }
+
+    // === PARROTFISH BEAK ===
+    if(e.type==='parrotfish'){
+      ctx.fillStyle=sp.accent;
+      ctx.fillRect((spine[0].x+dir.x*3)|0,(spine[0].y+dir.y*3)|0,3,3);
+    }
+
+    // === GROUPER SPOTS ===
+    if(e.type==='grouper'){
+      ctx.fillStyle=sp.accent;
+      for(let si of[2,3,4]){
+        if(si<spine.length){
+          ctx.fillRect((spine[si].x+rand(-2,2))|0,(spine[si].y+rand(-1,1))|0,2,2);
+        }
+      }
+    }
+
+    // === BARRACUDA MARKINGS ===
+    if(e.type==='barracuda'){
+      ctx.fillStyle=sp.accent;
+      for(let i=2;i<spine.length-2;i+=2){
+        let n=getNorm(i);
+        ctx.fillRect((spine[i].x+n.x*w[i]*0.5)|0,(spine[i].y+n.y*w[i]*0.5)|0,3,1);
+      }
+    }
+
+    // === WRASSE STRIPE ===
+    if(e.type==='wrasse'){
+      ctx.fillStyle=sp.accent;
+      for(let i=0;i<spine.length;i++){
+        ctx.fillRect(spine[i].x|0,spine[i].y|0,1,1);
+      }
+    }
+
+    // === EYE ===
+    if(w[0]>1.5){
+      let eN=getNorm(0);
+      let ex=spine[0].x+dir.x*2+eN.x*w[0]*0.4;
+      let ey=spine[0].y+dir.y*2+eN.y*w[0]*0.4;
+      ctx.fillStyle='#fff';ctx.fillRect(ex|0,ey|0,2,2);
+      ctx.fillStyle='#000';ctx.fillRect((ex+0.5)|0,(ey+0.5)|0,1,1);
+      // Other eye
+      let ex2=spine[0].x+dir.x*2-eN.x*w[0]*0.4;
+      let ey2=spine[0].y+dir.y*2-eN.y*w[0]*0.4;
+      ctx.fillStyle='#fff';ctx.fillRect(ex2|0,ey2|0,2,2);
+      ctx.fillStyle='#000';ctx.fillRect((ex2+0.5)|0,(ey2+0.5)|0,1,1);
+    }
+
+    // Mouth open
+    if(e.mouthOpen){
+      ctx.fillStyle='#200';
+      ctx.fillRect((spine[0].x+dir.x*3)|0,(spine[0].y+dir.y*3)|0,3,3);
+    }
+
+    ctx.globalAlpha=1.0;
+  }
+
+  renderJelly(ctx,e){
+    let bellR=e.sp.bellR;
+    let pulse=Math.sin(e.pulseCycle);
+    let sx=1+pulse*0.15,sy=1-pulse*0.08;
+
+    ctx.globalAlpha=0.5;
+    // Bell
+    ctx.fillStyle=e.sp.color;
+    ctx.beginPath();
+    ctx.ellipse(e.pos.x|0,e.pos.y|0,bellR*sx,bellR*sy,0,Math.PI,0);
+    ctx.fill();
+    // Inner glow
+    ctx.fillStyle=e.sp.under;
+    ctx.beginPath();
+    ctx.ellipse(e.pos.x|0,(e.pos.y+2)|0,bellR*sx*0.6,bellR*sy*0.5,0,Math.PI,0);
+    ctx.fill();
+    // Tentacles
+    ctx.strokeStyle='rgba(200,120,180,0.3)';ctx.lineWidth=1;
+    for(let i=0;i<6;i++){
+      let tx=e.pos.x+(i-2.5)*bellR*0.4;
+      ctx.beginPath();ctx.moveTo(tx,e.pos.y+bellR*sy*0.3);
+      for(let j=0;j<e.sp.tentLen;j++){
+        tx+=Math.sin(this.tick*0.03+i*1.5+j*0.4)*1.5;
+        ctx.lineTo(tx,e.pos.y+bellR*sy*0.3+j*1.5);
+      }
+      ctx.stroke();
+    }
+    // Night bioluminescence
+    if(this.nightFac>0.3){
+      ctx.fillStyle=`rgba(100,220,255,${this.nightFac*0.4})`;
+      ctx.fillRect((e.pos.x-1)|0,(e.pos.y-1)|0,3,3);
+    }
+    ctx.globalAlpha=1;ctx.lineWidth=1;
+  }
+
+  renderCrab(ctx,e){
+    let sc=Math.sin(e.swimCycle*5)*2;
+    ctx.fillStyle=e.sp.color;
+    ctx.fillRect((e.pos.x-4)|0,(e.pos.y-3+sc)|0,8,5);
+    ctx.fillStyle=e.sp.under;
+    // Claws
+    ctx.fillRect((e.pos.x-7)|0,(e.pos.y-1-sc)|0,3,2);
+    ctx.fillRect((e.pos.x+4)|0,(e.pos.y-1+sc)|0,3,2);
+    // Legs
+    ctx.fillStyle=e.sp.accent;
+    ctx.fillRect((e.pos.x-6)|0,(e.pos.y+2-sc)|0,2,2);
+    ctx.fillRect((e.pos.x+4)|0,(e.pos.y+2+sc)|0,2,2);
+    // Eyes
+    ctx.fillStyle='#fff';
+    ctx.fillRect((e.pos.x-2)|0,(e.pos.y-4)|0,1,1);
+    ctx.fillRect((e.pos.x+1)|0,(e.pos.y-4)|0,1,1);
+  }
+
+  // ===== EFFECTS =====
+  renderGodRays(ctx){
+    if(this.sun<0.2)return;
+    ctx.globalCompositeOperation='lighter';
+    for(let i=0;i<5;i++){
+      let topX=W*0.2*i+Math.sin(this.tick*0.008+i*1.7)*50;
+      let alpha=this.sun*0.025*(0.5+Math.sin(this.tick*0.01+i*2.3)*0.5);
+      ctx.fillStyle=`rgba(150,200,255,${alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(topX,0);ctx.lineTo(topX+120,0);
+      let shift=Math.sin(this.tick*0.005)*80;
+      ctx.lineTo(topX+200+shift,H);ctx.lineTo(topX-40+shift,H);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation='source-over';
+  }
+
+  renderCaustics(ctx){
+    if(this.sun<0.15)return;
+    ctx.globalCompositeOperation='lighter';
+    let t=this.tick*0.02;
+    for(let x=0;x<W;x+=3){
+      let v=Math.sin(x*0.08+t)+Math.sin(x*0.05-t*0.7)+Math.sin(x*0.12+t*1.3);
+      if(v>1.5){
+        let a=this.sun*(v-1.5)*0.06;
+        ctx.fillStyle=`rgba(200,230,255,${a})`;
+        let cy=FLOOR_Y-2+Math.sin(x*0.06+t*0.5)*2;
+        ctx.fillRect(x,(cy)|0,3,2);
+      }
+    }
+    ctx.globalCompositeOperation='source-over';
+  }
+
+  renderSurface(ctx){
+    for(let x=0;x<W;x+=2){
+      let wy=3+Math.sin(x*0.04+this.tick*0.03)*2+Math.sin(x*0.08-this.tick*0.015)*1;
+      let br=160+Math.sin(x*0.06+this.tick*0.04)*50;
+      let a=this.sun*0.4+0.15;
+      ctx.fillStyle=`rgba(${br|0},${(br+20)|0},${(br+40)|0},${a})`;
+      ctx.fillRect(x,(wy)|0,2,1);
+    }
+  }
+
+  renderDepthFog(ctx){
+    for(let y=0;y<H;y+=4){
+      let t=y/H;
+      let a=t*0.15+this.nightFac*t*0.1;
+      if(a<0.01)continue;
+      let col=this.nightFac>0.5?'5,10,30':'15,30,60';
+      ctx.fillStyle=`rgba(${col},${a})`;
+      ctx.fillRect(0,y,W,4);
+    }
+  }
+
+  renderNight(ctx){
+    if(this.nightFac<0.1)return;
+    ctx.fillStyle=`rgba(3,5,20,${this.nightFac*0.3})`;
+    ctx.fillRect(0,0,W,H);
+    // Bioluminescent sparkles
+    if(this.nightFac>0.4){
+      let n=Math.floor(this.nightFac*20);
+      for(let i=0;i<n;i++){
+        let sx=rand(0,W),sy=rand(H*0.2,H);
+        let br=Math.sin(this.tick*0.05+i*7)*0.5+0.5;
+        if(br>0.7){
+          ctx.fillStyle=`rgba(80,200,255,${br*this.nightFac*0.3})`;
+          ctx.fillRect(sx|0,sy|0,1,1);
+        }
+      }
+    }
+  }
+
+  // ===== HUD =====
+  renderHUD(ctx){
+    ctx.save();
+    ctx.globalAlpha=0.85;
+    ctx.fillStyle='rgba(1,10,21,0.8)';
+    ctx.fillRect(8,8,170,H-16);
+    ctx.fillStyle='#205c6a';
+    ctx.fillRect(8,8,170,2);
+
+    ctx.font='bold 14px monospace';
+    ctx.fillStyle='#fff';
+    ctx.fillText('LIVING OCEAN',18,28);
+
+    // Time
+    let hr=Math.floor(this.tod*24);
+    let mn=Math.floor((this.tod*24*60)%60);
+    let day=Math.floor(this.tick/3600)+1;
+    let icon=this.sun>0.4?'DAY':'NIGHT';
+    ctx.font='12px monospace';
+    ctx.fillStyle='#ffda75';
+    ctx.fillText(`${icon} Day ${day} ${String(hr).padStart(2,'0')}:${String(mn).padStart(2,'0')}`,18,44);
+
+    // Populations
+    let specList=['sardine','damselfish','clownfish','tang','parrotfish','wrasse',
+      'mackerel','barracuda','grouper','shark','manta','jellyfish','turtle','crab'];
+    let colors={
+      sardine:'#a0d8ef',damselfish:'#e8c820',clownfish:'#e07020',tang:'#3060e0',
+      parrotfish:'#29c2a6',wrasse:'#2080e0',mackerel:'#4db8ff',barracuda:'#b0c0d0',
+      grouper:'#6b5b4e',shark:'#808a96',manta:'#506880',jellyfish:'#e080c0',
+      turtle:'#408050',crab:'#ff6b6b'
+    };
+    let y=62;
+    ctx.font='10px monospace';
+    for(let k of specList){
+      let c=this.popCounts[k]||0;
+      ctx.fillStyle=colors[k]||'#aaa';
+      ctx.fillRect(18,y-4,4,4);
+      ctx.fillText(`${k.slice(0,8).padEnd(9)} ${c}`,26,y);
+      y+=13;
+    }
+
+    // Zoo + phyto
+    y+=4;
+    let zooC=0;for(let z of this.zoo)if(z.on)zooC++;
+    let phytoM=0;for(let i=0;i<this.grid.len;i++)phytoM+=this.grid.P[i];
+    ctx.fillStyle='#7fb85b';ctx.fillText(`phyto    ${Math.round(phytoM)}m`,18,y);y+=13;
+    ctx.fillStyle='#a6dbee';ctx.fillText(`zoo      ${zooC}`,18,y);y+=13;
+
+    // Total mass
+    let totalM=0;
+    for(let i=0;i<this.grid.len;i++)totalM+=this.grid.N[i]+this.grid.P[i];
+    for(let z of this.zoo)if(z.on)totalM+=z.mass;
+    for(let d of this.detritus)if(d.on)totalM+=d.mass;
+    for(let e of this.entities)if(!e.dead)totalM+=e.mass;
+    y+=4;
+    ctx.fillStyle='#4af5b6';
+    ctx.fillText(`mass ${Math.round(totalM)}`,18,y);
+
+    // Mini population graph
+    y+=20;
+    let gW=150,gH=50;
+    ctx.fillStyle='rgba(0,0,0,0.5)';
+    ctx.fillRect(14,y,gW,gH);
+    let graphSp=['sardine','mackerel','shark','parrotfish'];
+    let gCols=['#a0d8ef','#4db8ff','#808a96','#29c2a6'];
+    let maxV=1;
+    for(let k of graphSp)for(let v of(this.popHist[k]||[]))if(v>maxV)maxV=v;
+    for(let si=0;si<graphSp.length;si++){
+      let hist=this.popHist[graphSp[si]]||[];
+      ctx.fillStyle=gCols[si];
+      for(let i=0;i<hist.length&&i<gW;i++){
+        let bh=Math.max(1,Math.round(hist[i]/maxV*(gH-4)));
+        ctx.fillRect(14+i,y+gH-2-bh,1,bh);
+      }
+    }
+
+    ctx.restore();
+  }
+}
+
+// ===== BOOTSTRAP =====
+const engine=new LivingOcean();
+function loop(){engine.update();engine.render();requestAnimationFrame(loop)}
+loop();
+</script></body></html>
